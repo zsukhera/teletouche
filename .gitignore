@@ -1,0 +1,28 @@
+# Build output
+build/
+out/
+.vs/
+*.user
+CMakeUserPresets.json
+
+# Local helper and its output
+build_and_log.bat
+build_log.txt
+
+# Personal files from development. They hold machine details (sensor serial,
+# Windows user paths), so they stay out of the repository.
+baseline.txt
+learn_log*.txt
+enroll_log*.txt
+fingerPrintShortcutsApp.txt
+backup-*/
+
+# Raw screenshots dropped in the root (the README uses docs/screenshot.png)
+Screenshot*.png
+
+# Runtime files, in case the app is run with --data-dir pointing here
+config.json
+config.json.bad-*
+*.log
+*.log.1
+*.log.2
