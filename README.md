@@ -58,7 +58,7 @@ Teletouche listens for exactly these touches through the standard Windows Biomet
 ## Getting started
 
 ```bat
-git clone https://github.com/hafabdulla/teletouche.git
+git clone https://github.com/zsukhera/teletouche.git
 cd teletouche
 build.bat
 ```
