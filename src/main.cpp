@@ -41,10 +41,11 @@ static bool CreateDX11(HWND hwnd) {
                      &g_pSwapChain, &g_pd3dDevice, &fl, &g_pd3dCtx);
     if (FAILED(hr)) return false;
     ID3D11Texture2D* pBack = nullptr;
-    g_pSwapChain->GetBuffer(0, IID_PPV_ARGS(&pBack));
-    g_pd3dDevice->CreateRenderTargetView(pBack, nullptr, &g_pRTV);
+    hr = g_pSwapChain->GetBuffer(0, IID_PPV_ARGS(&pBack));
+    if (FAILED(hr) || !pBack) return false;
+    hr = g_pd3dDevice->CreateRenderTargetView(pBack, nullptr, &g_pRTV);
     pBack->Release();
-    return true;
+    return SUCCEEDED(hr);
 }
 static void CleanDX11() {
     if (g_pRTV)       { g_pRTV->Release();       g_pRTV       = nullptr; }
@@ -52,13 +53,50 @@ static void CleanDX11() {
     if (g_pd3dCtx)    { g_pd3dCtx->Release();     g_pd3dCtx    = nullptr; }
     if (g_pd3dDevice) { g_pd3dDevice->Release();  g_pd3dDevice = nullptr; }
 }
+// Rebuilds the render target after a resize.  Every step can fail when the graphics
+// driver was reset (sleep, unlock, driver update); then g_pRTV stays null and the main
+// loop rebuilds the whole device instead of crashing.
 static void ResizeRTV() {
     if (g_pRTV) { g_pRTV->Release(); g_pRTV = nullptr; }
-    g_pSwapChain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
+    if (!g_pSwapChain || !g_pd3dDevice) return;
+    if (FAILED(g_pSwapChain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, 0))) return;
     ID3D11Texture2D* pBack = nullptr;
-    g_pSwapChain->GetBuffer(0, IID_PPV_ARGS(&pBack));
-    g_pd3dDevice->CreateRenderTargetView(pBack, nullptr, &g_pRTV);
+    if (FAILED(g_pSwapChain->GetBuffer(0, IID_PPV_ARGS(&pBack))) || !pBack) return;
+    if (FAILED(g_pd3dDevice->CreateRenderTargetView(pBack, nullptr, &g_pRTV))) g_pRTV = nullptr;
     pBack->Release();
+}
+
+// Throws away the D3D device and makes a new one, with ImGui's DX11 backend.
+// Returns false if the new device couldn't be made (tried again next frame).
+static bool g_dx11BackendUp = false;   // ImGui's DX11 backend is initialised
+
+static bool RecreateDevice(HWND hwnd) {
+    if (g_dx11BackendUp) {
+        ImGui_ImplDX11_Shutdown();
+        g_dx11BackendUp = false;
+    }
+    CleanDX11();
+    if (!CreateDX11(hwnd)) {
+        CleanDX11();
+        return false;
+    }
+    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dCtx);
+    g_dx11BackendUp = true;
+    return true;
+}
+
+// Last words in the log if Teletouche ever crashes, so a silent stop leaves a trace.
+static LONG WINAPI CrashLogger(EXCEPTION_POINTERS* info) {
+    wchar_t buf[128];
+    unsigned code = 0;
+    void* where = nullptr;
+    if (info && info->ExceptionRecord) {
+        code  = static_cast<unsigned>(info->ExceptionRecord->ExceptionCode);
+        where = info->ExceptionRecord->ExceptionAddress;
+    }
+    swprintf_s(buf, L"Teletouche crashed: exception 0x%08X at %p", code, where);
+    fk::log::Write(buf);
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 // ---- WndProc ----------------------------------------------------------------
@@ -178,6 +216,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     fk::log::Init(fk::DataDir() + L"\\teletouche.log");
     fk::log::Write(L"Teletouche starting");
+    SetUnhandledExceptionFilter(CrashLogger);
+
+    // If Teletouche crashes or hangs after running for at least a minute, Windows
+    // starts it again (hidden in the tray).  Not used when the user exits normally.
+    RegisterApplicationRestart(L"--tray", 0);
 
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
@@ -215,6 +258,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dCtx);
+    g_dx11BackendUp = true;
 
     fk::tray::Init(hwnd, hInst);
     WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
@@ -227,6 +271,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     UpdateWindow(hwnd);
 
     bool visible = !startHidden;
+    bool deviceLostLogged = false;
     for (;;) {
         MSG msg;
         if (!visible) {
@@ -250,6 +295,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         visible = IsWindowVisible(hwnd) != 0;
         if (!visible) continue;
 
+        // No render target means the graphics device was lost (driver reset on wake or
+        // unlock).  Rebuild it before drawing; until that works, just wait.
+        if (!g_pRTV || !g_dx11BackendUp) {
+            if (!deviceLostLogged) {
+                fk::log::Write(L"Graphics device lost, rebuilding it");
+                deviceLostLogged = true;
+            }
+            if (!RecreateDevice(hwnd)) {
+                Sleep(500);
+                continue;
+            }
+            fk::log::Write(L"Graphics device rebuilt");
+            deviceLostLogged = false;
+        }
+
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
@@ -263,18 +323,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         }
 
         ImGui::Render();
+
         const float clear[4] = {0.1f, 0.1f, 0.1f, 1.0f};
         g_pd3dCtx->OMSetRenderTargets(1, &g_pRTV, nullptr);
         g_pd3dCtx->ClearRenderTargetView(g_pRTV, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        g_pSwapChain->Present(1, 0);
+        HRESULT presentHr = g_pSwapChain->Present(1, 0);
+        if (presentHr == DXGI_ERROR_DEVICE_REMOVED || presentHr == DXGI_ERROR_DEVICE_RESET) {
+            // Drop the render target; the check before drawing rebuilds the device.
+            g_pRTV->Release();
+            g_pRTV = nullptr;
+        }
         Sleep(10);
     }
 done:
+    fk::log::Write(L"Teletouche exiting");
     g_app = nullptr;
     app.Shutdown();
     fk::tray::Destroy();
-    ImGui_ImplDX11_Shutdown();
+    if (g_dx11BackendUp) ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
     CleanDX11();
